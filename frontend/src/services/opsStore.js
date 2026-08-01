@@ -717,6 +717,9 @@ export const opsApi = {
         const data = await response.json().catch(() => ({}));
 
         if (!response.ok) {
+          if (response.status === 404 || response.status === 405) {
+            throw new Error("people endpoint unavailable");
+          }
           return fail(data.message || "تعذر إضافة الموظف", response.status);
         }
 
@@ -790,6 +793,9 @@ export const opsApi = {
         const data = await response.json().catch(() => ({}));
 
         if (!response.ok) {
+          if (response.status === 404 || response.status === 405) {
+            throw new Error("people endpoint unavailable");
+          }
           return fail(data.message || "تعذر حذف الموظف", response.status);
         }
 
