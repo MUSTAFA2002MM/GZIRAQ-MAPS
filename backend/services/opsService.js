@@ -46,6 +46,61 @@ function normalizeAdminProfile(profile) {
   };
 }
 
+/**
+ * Union people by id so a stale full-store PUT cannot wipe newly added
+ * agents/employees. Soft-deletes (is_active: false) always win.
+ */
+function mergePeopleLists(current = [], incoming = []) {
+  const map = new Map();
+
+  for (const item of [...(current || []), ...(incoming || [])]) {
+    if (!item || item.id == null) continue;
+    const id = Number(item.id);
+    if (!Number.isFinite(id)) continue;
+
+    const normalized = {
+      ...item,
+      id,
+      name: String(item.name || "").trim() || "بدون اسم",
+      pin: String(item.pin || "").trim(),
+      is_active: item.is_active !== false,
+      created_at: item.created_at || new Date().toISOString(),
+    };
+
+    const prev = map.get(id);
+    if (!prev) {
+      map.set(id, normalized);
+      continue;
+    }
+
+    // Deactivation wins so deletes are not resurrected by stale clients.
+    if (prev.is_active === false || normalized.is_active === false) {
+      map.set(id, {
+        ...prev,
+        ...normalized,
+        is_active: false,
+      });
+      continue;
+    }
+
+    const prevTime = prev.created_at ? new Date(prev.created_at).getTime() : 0;
+    const nextTime = normalized.created_at
+      ? new Date(normalized.created_at).getTime()
+      : 0;
+    map.set(id, nextTime >= prevTime ? { ...prev, ...normalized } : { ...normalized, ...prev });
+  }
+
+  return Array.from(map.values()).sort((a, b) => Number(b.id) - Number(a.id));
+}
+
+function maxNextId(list = [], currentNext = 1) {
+  const maxId = (list || []).reduce((max, item) => {
+    const id = Number(item?.id);
+    return Number.isFinite(id) && id > max ? id : max;
+  }, 0);
+  return Math.max(1, Number(currentNext) || 1, maxId + 1);
+}
+
 /** Keep the freshest GPS point per agent — prevents stale PUT from wiping live tracks. */
 function mergeAgentLocations(current = [], incoming = []) {
   const map = new Map();
@@ -180,6 +235,8 @@ function writeStore(store) {
 module.exports = {
   createDefaultOps,
   normalizeAdminProfile,
+  mergePeopleLists,
+  maxNextId,
   mergeAgentLocations,
   mergeNotifications,
   readStore,

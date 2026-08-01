@@ -3,6 +3,8 @@ const {
   writeStore,
   createDefaultOps,
   normalizeAdminProfile,
+  mergePeopleLists,
+  maxNextId,
   mergeAgentLocations,
   mergeNotifications,
 } = require("../services/opsService");
@@ -32,6 +34,15 @@ function putOps(req, res) {
 
   const current = readStore();
   const defaults = createDefaultOps();
+  const agents = mergePeopleLists(
+    current.agents || [],
+    Array.isArray(incoming.agents) ? incoming.agents : []
+  );
+  const employees = mergePeopleLists(
+    current.employees || [],
+    Array.isArray(incoming.employees) ? incoming.employees : []
+  );
+
   const store = {
     ...defaults,
     ...incoming,
@@ -48,8 +59,9 @@ function putOps(req, res) {
       ...defaults.company,
       ...(incoming.company || {}),
     },
-    agents: Array.isArray(incoming.agents) ? incoming.agents : [],
-    employees: Array.isArray(incoming.employees) ? incoming.employees : [],
+    // Never replace people lists wholesale — stale clients were wiping new agents.
+    agents,
+    employees,
     customers: Array.isArray(incoming.customers) ? incoming.customers : [],
     orders: Array.isArray(incoming.orders) ? incoming.orders : [],
     attendance: Array.isArray(incoming.attendance) ? incoming.attendance : [],
@@ -65,6 +77,22 @@ function putOps(req, res) {
     nextIds: {
       ...defaults.nextIds,
       ...(incoming.nextIds || {}),
+      agent: maxNextId(
+        agents,
+        Math.max(
+          Number(defaults.nextIds.agent) || 1,
+          Number(current.nextIds?.agent) || 1,
+          Number(incoming.nextIds?.agent) || 1
+        )
+      ),
+      employee: maxNextId(
+        employees,
+        Math.max(
+          Number(defaults.nextIds.employee) || 1,
+          Number(current.nextIds?.employee) || 1,
+          Number(incoming.nextIds?.employee) || 1
+        )
+      ),
       notification: Math.max(
         Number(defaults.nextIds.notification) || 1,
         Number(current.nextIds?.notification) || 1,
@@ -254,6 +282,170 @@ function changeAdminPassword(req, res) {
   });
 }
 
+function activePeople(list = []) {
+  return (list || []).filter((item) => item && item.is_active !== false);
+}
+
+function createAgent(req, res) {
+  const cleanName = String(req.body?.name || "").trim();
+  const cleanPin = String(req.body?.pin || "").trim();
+
+  if (!cleanName || !/^\d{4}$/.test(cleanPin)) {
+    return res.status(400).json({
+      success: false,
+      message: "أدخل اسم المندوب و PIN من 4 أرقام",
+    });
+  }
+
+  const store = readStore();
+  store.agents = Array.isArray(store.agents) ? store.agents : [];
+  store.nextIds = store.nextIds || createDefaultOps().nextIds;
+
+  if (
+    store.agents.some(
+      (item) => item.is_active !== false && String(item.pin) === cleanPin
+    )
+  ) {
+    return res.status(409).json({
+      success: false,
+      message: "رمز PIN مستخدم مسبقًا",
+    });
+  }
+
+  store.nextIds.agent = maxNextId(store.agents, store.nextIds.agent);
+  const agent = {
+    id: store.nextIds.agent++,
+    name: cleanName,
+    pin: cleanPin,
+    role: "delivery",
+    is_active: true,
+    created_at: new Date().toISOString(),
+  };
+
+  store.agents = mergePeopleLists(store.agents, [agent]);
+  store.updatedAt = Date.now();
+  writeStore(store);
+
+  return res.status(201).json({
+    success: true,
+    agent,
+    agents: activePeople(store.agents),
+  });
+}
+
+function deleteAgent(req, res) {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "معرّف المندوب غير صالح",
+    });
+  }
+
+  const store = readStore();
+  store.agents = Array.isArray(store.agents) ? store.agents : [];
+  const existing = store.agents.find((item) => Number(item.id) === id);
+
+  if (!existing) {
+    return res.status(404).json({
+      success: false,
+      message: "المندوب غير موجود",
+    });
+  }
+
+  store.agents = store.agents.map((item) =>
+    Number(item.id) === id ? { ...item, is_active: false } : item
+  );
+  store.updatedAt = Date.now();
+  writeStore(store);
+
+  return res.json({
+    success: true,
+    message: "تم حذف المندوب",
+    agents: activePeople(store.agents),
+  });
+}
+
+function createEmployee(req, res) {
+  const cleanName = String(req.body?.name || "").trim();
+  const cleanPin = String(req.body?.pin || "").trim();
+
+  if (!cleanName || !/^\d{4}$/.test(cleanPin)) {
+    return res.status(400).json({
+      success: false,
+      message: "أدخل اسم الموظف و PIN من 4 أرقام",
+    });
+  }
+
+  const store = readStore();
+  store.employees = Array.isArray(store.employees) ? store.employees : [];
+  store.nextIds = store.nextIds || createDefaultOps().nextIds;
+
+  if (
+    store.employees.some(
+      (item) => item.is_active !== false && String(item.pin) === cleanPin
+    )
+  ) {
+    return res.status(409).json({
+      success: false,
+      message: "رمز PIN مستخدم مسبقًا",
+    });
+  }
+
+  store.nextIds.employee = maxNextId(store.employees, store.nextIds.employee);
+  const employee = {
+    id: store.nextIds.employee++,
+    name: cleanName,
+    pin: cleanPin,
+    role: "employee",
+    is_active: true,
+    created_at: new Date().toISOString(),
+  };
+
+  store.employees = mergePeopleLists(store.employees, [employee]);
+  store.updatedAt = Date.now();
+  writeStore(store);
+
+  return res.status(201).json({
+    success: true,
+    employee,
+    employees: activePeople(store.employees),
+  });
+}
+
+function deleteEmployee(req, res) {
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "معرّف الموظف غير صالح",
+    });
+  }
+
+  const store = readStore();
+  store.employees = Array.isArray(store.employees) ? store.employees : [];
+  const existing = store.employees.find((item) => Number(item.id) === id);
+
+  if (!existing) {
+    return res.status(404).json({
+      success: false,
+      message: "الموظف غير موجود",
+    });
+  }
+
+  store.employees = store.employees.map((item) =>
+    Number(item.id) === id ? { ...item, is_active: false } : item
+  );
+  store.updatedAt = Date.now();
+  writeStore(store);
+
+  return res.json({
+    success: true,
+    message: "تم حذف الموظف",
+    employees: activePeople(store.employees),
+  });
+}
+
 module.exports = {
   getOps,
   putOps,
@@ -261,6 +453,10 @@ module.exports = {
   updateAgentLocation,
   listNotifications,
   markNotificationsRead,
+  createAgent,
+  deleteAgent,
+  createEmployee,
+  deleteEmployee,
   adminLogin,
   changeAdminPassword,
 };

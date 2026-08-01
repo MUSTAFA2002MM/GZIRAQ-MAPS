@@ -199,6 +199,82 @@ function storeHasData(store) {
   );
 }
 
+/** Keep every agent/employee id from both sides; soft-delete wins. */
+function mergePeopleLists(current = [], incoming = []) {
+  const map = new Map();
+
+  for (const item of [...(current || []), ...(incoming || [])]) {
+    if (!item || item.id == null) continue;
+    const id = Number(item.id);
+    if (!Number.isFinite(id)) continue;
+
+    const normalized = {
+      ...item,
+      id,
+      name: String(item.name || "").trim() || "بدون اسم",
+      pin: String(item.pin || "").trim(),
+      is_active: item.is_active !== false,
+      created_at: item.created_at || new Date().toISOString(),
+    };
+
+    const prev = map.get(id);
+    if (!prev) {
+      map.set(id, normalized);
+      continue;
+    }
+
+    if (prev.is_active === false || normalized.is_active === false) {
+      map.set(id, {
+        ...prev,
+        ...normalized,
+        is_active: false,
+      });
+      continue;
+    }
+
+    map.set(id, { ...prev, ...normalized });
+  }
+
+  return Array.from(map.values()).sort((a, b) => Number(b.id) - Number(a.id));
+}
+
+function activePeople(list = []) {
+  return (list || []).filter((item) => item && item.is_active !== false);
+}
+
+function mergePeopleIntoStore(base, other) {
+  const agents = mergePeopleLists(base.agents, other?.agents);
+  const employees = mergePeopleLists(base.employees, other?.employees);
+  const nextIds = {
+    ...(base.nextIds || {}),
+  };
+  const maxAgentId = agents.reduce(
+    (max, item) => (Number(item.id) > max ? Number(item.id) : max),
+    0
+  );
+  const maxEmployeeId = employees.reduce(
+    (max, item) => (Number(item.id) > max ? Number(item.id) : max),
+    0
+  );
+  nextIds.agent = Math.max(
+    Number(base.nextIds?.agent) || 1,
+    Number(other?.nextIds?.agent) || 1,
+    maxAgentId + 1
+  );
+  nextIds.employee = Math.max(
+    Number(base.nextIds?.employee) || 1,
+    Number(other?.nextIds?.employee) || 1,
+    maxEmployeeId + 1
+  );
+
+  return {
+    ...base,
+    agents,
+    employees,
+    nextIds,
+  };
+}
+
 let opsQueue = Promise.resolve();
 
 function withOpsLock(task) {
@@ -262,22 +338,28 @@ async function syncOpsFromServer() {
   const localTs = Number(local.updatedAt) || 0;
   const remoteTs = Number(remote.updatedAt) || 0;
 
-  // Keep newer local edits (e.g. just-added agents) and push them up.
+  // Keep newer local edits (e.g. just-added agents) and push them up —
+  // but always merge people lists first so we never overwrite remote agents.
   if (localTs > remoteTs && storeHasData(local)) {
     try {
-      const saved = await pushRemoteOps(local);
-      writeLocalOps({ ...saved, updatedAt: Math.max(localTs, Number(saved.updatedAt) || 0) });
+      const mergedLocal = mergePeopleIntoStore(local, remote);
+      const saved = await pushRemoteOps(mergedLocal);
+      const finalStore = mergePeopleIntoStore(saved, mergedLocal);
+      writeLocalOps({
+        ...finalStore,
+        updatedAt: Math.max(localTs, Number(saved.updatedAt) || 0),
+      });
       return readLocalOps();
     } catch (error) {
       console.warn("ops push during sync failed:", error);
-      return local;
+      return mergePeopleIntoStore(local, remote);
     }
   }
 
   if (!storeHasData(remote) && storeHasData(local)) {
     try {
       const saved = await pushRemoteOps(local);
-      writeLocalOps(saved);
+      writeLocalOps(mergePeopleIntoStore(saved, local));
       return readLocalOps();
     } catch (error) {
       console.warn("ops bootstrap push failed:", error);
@@ -285,8 +367,12 @@ async function syncOpsFromServer() {
     }
   }
 
-  writeLocalOps(remote);
-  return remote;
+  const mergedRemote = mergePeopleIntoStore(remote, local);
+  writeLocalOps({
+    ...mergedRemote,
+    updatedAt: Math.max(remoteTs, Number(mergedRemote.updatedAt) || 0),
+  });
+  return readLocalOps();
 }
 
 async function saveOps(store) {
@@ -477,13 +563,12 @@ export const opsApi = {
   async listAgents() {
     return withOpsLock(async () => {
       const store = await syncOpsFromServer();
-      return ok({ agents: store.agents });
+      return ok({ agents: activePeople(store.agents) });
     });
   },
 
   async createAgent({ name, pin }) {
     return withOpsLock(async () => {
-      const store = await syncOpsFromServer();
       const cleanName = String(name || "").trim();
       const cleanPin = String(pin || "").trim();
 
@@ -491,50 +576,131 @@ export const opsApi = {
         return fail("أدخل اسم المندوب و PIN من 4 أرقام");
       }
 
-      if (store.agents.some((item) => item.pin === cleanPin)) {
-        return fail("رمز PIN مستخدم مسبقًا", 409);
+      try {
+        const response = await fetch(`${API_URL}/api/ops/agents`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: cleanName, pin: cleanPin }),
+        });
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 405) {
+            throw new Error("people endpoint unavailable");
+          }
+          return fail(data.message || "تعذر إضافة المندوب", response.status);
+        }
+
+        const local = readLocalOps();
+        const agents = mergePeopleLists(local.agents, [
+          data.agent,
+          ...(data.agents || []),
+        ]);
+        writeLocalOps({
+          ...local,
+          agents,
+          updatedAt: Date.now(),
+          nextIds: {
+            ...local.nextIds,
+            agent: Math.max(
+              Number(local.nextIds?.agent) || 1,
+              ...agents.map((item) => Number(item.id) + 1),
+              1
+            ),
+          },
+        });
+
+        return {
+          ok: true,
+          status: 201,
+          data: {
+            success: true,
+            agent: data.agent,
+            agents: activePeople(agents),
+          },
+        };
+      } catch {
+        // Fallback to local save if dedicated endpoint is unavailable.
+        const store = await syncOpsFromServer();
+        if (store.agents.some((item) => item.is_active !== false && item.pin === cleanPin)) {
+          return fail("رمز PIN مستخدم مسبقًا", 409);
+        }
+
+        const agent = {
+          id: store.nextIds.agent++,
+          name: cleanName,
+          pin: cleanPin,
+          role: "delivery",
+          is_active: true,
+          created_at: new Date().toISOString(),
+        };
+        store.agents = mergePeopleLists(store.agents, [agent]);
+        const saved = await saveOps(store);
+        return {
+          ok: true,
+          status: 201,
+          data: {
+            success: true,
+            agent,
+            agents: activePeople(saved.agents),
+          },
+        };
       }
-
-      const agent = {
-        id: store.nextIds.agent++,
-        name: cleanName,
-        pin: cleanPin,
-        role: "delivery",
-        is_active: true,
-        created_at: new Date().toISOString(),
-      };
-
-      store.agents.unshift(agent);
-      const saved = await saveOps(store);
-      return {
-        ok: true,
-        status: 201,
-        data: { success: true, agent, agents: saved.agents },
-      };
     });
   },
 
   async deleteAgent(id) {
     return withOpsLock(async () => {
-      const store = await syncOpsFromServer();
-      store.agents = store.agents.filter(
-        (item) => Number(item.id) !== Number(id)
-      );
-      const saved = await saveOps(store);
-      return ok({ message: "تم حذف المندوب", agents: saved.agents });
+      try {
+        const response = await fetch(`${API_URL}/api/ops/agents/${id}`, {
+          method: "DELETE",
+        });
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 405) {
+            throw new Error("people endpoint unavailable");
+          }
+          return fail(data.message || "تعذر حذف المندوب", response.status);
+        }
+
+        const local = readLocalOps();
+        const agents = (local.agents || []).map((item) =>
+          Number(item.id) === Number(id)
+            ? { ...item, is_active: false }
+            : item
+        );
+        writeLocalOps({ ...local, agents, updatedAt: Date.now() });
+
+        return ok({
+          message: data.message || "تم حذف المندوب",
+          agents: activePeople(agents),
+        });
+      } catch {
+        const store = await syncOpsFromServer();
+        store.agents = (store.agents || []).map((item) =>
+          Number(item.id) === Number(id)
+            ? { ...item, is_active: false }
+            : item
+        );
+        const saved = await saveOps(store);
+        return ok({
+          message: "تم حذف المندوب",
+          agents: activePeople(saved.agents),
+        });
+      }
     });
   },
 
   async listEmployees() {
     return withOpsLock(async () => {
       const store = await syncOpsFromServer();
-      return ok({ employees: store.employees });
+      return ok({ employees: activePeople(store.employees) });
     });
   },
 
   async createEmployee({ name, pin }) {
     return withOpsLock(async () => {
-      const store = await syncOpsFromServer();
       const cleanName = String(name || "").trim();
       const cleanPin = String(pin || "").trim();
 
@@ -542,37 +708,116 @@ export const opsApi = {
         return fail("أدخل اسم الموظف و PIN من 4 أرقام");
       }
 
-      if (store.employees.some((item) => item.pin === cleanPin)) {
-        return fail("رمز PIN مستخدم مسبقًا", 409);
+      try {
+        const response = await fetch(`${API_URL}/api/ops/employees`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: cleanName, pin: cleanPin }),
+        });
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return fail(data.message || "تعذر إضافة الموظف", response.status);
+        }
+
+        const local = readLocalOps();
+        const employees = mergePeopleLists(local.employees, [
+          data.employee,
+          ...(data.employees || []),
+        ]);
+        writeLocalOps({
+          ...local,
+          employees,
+          updatedAt: Date.now(),
+          nextIds: {
+            ...local.nextIds,
+            employee: Math.max(
+              Number(local.nextIds?.employee) || 1,
+              ...employees.map((item) => Number(item.id) + 1),
+              1
+            ),
+          },
+        });
+
+        return {
+          ok: true,
+          status: 201,
+          data: {
+            success: true,
+            employee: data.employee,
+            employees: activePeople(employees),
+          },
+        };
+      } catch {
+        const store = await syncOpsFromServer();
+        if (
+          store.employees.some(
+            (item) => item.is_active !== false && item.pin === cleanPin
+          )
+        ) {
+          return fail("رمز PIN مستخدم مسبقًا", 409);
+        }
+
+        const employee = {
+          id: store.nextIds.employee++,
+          name: cleanName,
+          pin: cleanPin,
+          role: "employee",
+          is_active: true,
+          created_at: new Date().toISOString(),
+        };
+        store.employees = mergePeopleLists(store.employees, [employee]);
+        const saved = await saveOps(store);
+        return {
+          ok: true,
+          status: 201,
+          data: {
+            success: true,
+            employee,
+            employees: activePeople(saved.employees),
+          },
+        };
       }
-
-      const employee = {
-        id: store.nextIds.employee++,
-        name: cleanName,
-        pin: cleanPin,
-        role: "employee",
-        is_active: true,
-        created_at: new Date().toISOString(),
-      };
-
-      store.employees.unshift(employee);
-      const saved = await saveOps(store);
-      return {
-        ok: true,
-        status: 201,
-        data: { success: true, employee, employees: saved.employees },
-      };
     });
   },
 
   async deleteEmployee(id) {
     return withOpsLock(async () => {
-      const store = await syncOpsFromServer();
-      store.employees = store.employees.filter(
-        (item) => Number(item.id) !== Number(id)
-      );
-      const saved = await saveOps(store);
-      return ok({ message: "تم حذف الموظف", employees: saved.employees });
+      try {
+        const response = await fetch(`${API_URL}/api/ops/employees/${id}`, {
+          method: "DELETE",
+        });
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          return fail(data.message || "تعذر حذف الموظف", response.status);
+        }
+
+        const local = readLocalOps();
+        const employees = (local.employees || []).map((item) =>
+          Number(item.id) === Number(id)
+            ? { ...item, is_active: false }
+            : item
+        );
+        writeLocalOps({ ...local, employees, updatedAt: Date.now() });
+
+        return ok({
+          message: data.message || "تم حذف الموظف",
+          employees: activePeople(employees),
+        });
+      } catch {
+        const store = await syncOpsFromServer();
+        store.employees = (store.employees || []).map((item) =>
+          Number(item.id) === Number(id)
+            ? { ...item, is_active: false }
+            : item
+        );
+        const saved = await saveOps(store);
+        return ok({
+          message: "تم حذف الموظف",
+          employees: activePeople(saved.employees),
+        });
+      }
     });
   },
 
